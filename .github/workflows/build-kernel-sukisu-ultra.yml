@@ -1,3 +1,111 @@
+# ============================================================
+# WIP / DRAFT — JANGAN FLASH DULU (dibuat 2026-11-28 malam)
+# Build Kernel SukiSU Ultra (SukiSU Nova) — Samsung A03 Core A032F
+# Kernel 4.14 non-GKI, 32-bit penuh:
+#   uname -m = armv8l, ro.product.cpu.abi = armeabi-v7a
+#   ARCH=arm, target zImage (arch/arm/boot/zImage)
+#
+# Status riset (update 2026-11-29 pagi, semua TODO tertutup):
+#  [OK]  builtin branch = manual hooks, bawa SUSFS sendiri
+#        (CONFIG_KSU_SUSFS + sub-options), jadi TIDAK perlu patch
+#        susfs4ksu terpisah. setup.sh: bash -s builtin
+#  [OK]  CONFIG_KSU_MANUAL_HOOK / CONFIG_KSU_TRACEPOINT_HOOK
+#        SUDAH TIDAK ADA di SukiSU Nova — jangan di-enable.
+#  [OK]  Untuk ARM 32-bit 4.14, yang direkomendasikan:
+#        CONFIG_KSU_TAMPER_SYSCALL_TABLE=y
+#        (Kconfig: verified 3.0~7.1, recommended 3.0~4.14).
+#  [OK]  Non-GKI wajib: CONFIG_KALLSYMS=y + CONFIG_KALLSYMS_ALL=y
+#  [OK]  KPM butuh kernel 64-bit — WAJIB disable di 32-bit.
+#  [OK]  Toolchain ARM32 14.3 URL TERVERIFIK 2026-11-29:
+#        developer.arm.com/.../arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-linux-gnueabihf.tar.xz
+#  [OK]  path_umount() backport — patch dari kernelsu.org
+#        (can_umount + path_umount di fs/namespace.c) sudah
+#        ditulis di step di bawah. Tanpa ini, "Umount modules"
+#        tidak jalan di kernel <5.9.
+#  [FIX] setup.sh BERMASALAH (temuan 2026-11-29): setup.sh di
+#        GitHub raw (SukiSU-Ultra main DAN SukiSU-Nova main,
+#        isinya identik) itu script LAMA — dia clone
+#        git.zako.shirkneko.top:20004/shirkneko/SukiSU lalu
+#        `git checkout "$1" || echo "Checkout default branch"`.
+#        Jadi `bash -s builtin` TIDAK pilih branch builtin,
+#        dia coba checkout tag/commit "builtin", gagal, lalu
+#        diam-diam balik ke main. Step di bawah sekarang
+#        VERIFIKASI branch yang ter-checkout, dan coba
+#        `git checkout builtin` secara eksplisit kalau perlu.
+#        URL di docs (git.zako.../raw/branch/main/kernel/setup.sh)
+#        kemungkinan script yang lebih baru — tetap pakai itu
+#        sebagai sumber utama, dengan verifikasi di atas.
+#  [FIX 2026-11-29 09:54 — error SAMA muncul lagi, penyebab
+#        sebenarnya: grep gw yang salah, bukan branch-nya]
+#        Di file Kconfig, opsinya ditulis "config KSU_SUSFS",
+#        BUKAN "CONFIG_KSU_SUSFS" — prefix CONFIG_ cuma ada di
+#        .config hasil olddefconfig. grep lama
+#        `grep -q 'CONFIG_KSU_SUSFS' drivers/kernelsu/Kconfig`
+#        SELALU gagal, bahkan di builtin yang benar (dicek
+#        langsung: curl Kconfig builtin, grep -c CONFIG_KSU_SUSFS
+#        = 0, sedangkan "config KSU_SUSFS" ada). Jadi error dua
+#        kali itu salah gw, bukan salah branch. Sudah diperbaiki
+#        jadi `grep -q 'config KSU_SUSFS'`.
+#  [FIX 2026-11-29 09:17 — error user: CONFIG_KSU_SUSFS tidak
+#        ada di drivers/kernelsu/Kconfig]
+#        Penyebabnya terkonfirmasi: Kconfig branch MAIN SukiSU-Nova
+#        TIDAK punya CONFIG_KSU_SUSFS sama sekali, sedangkan
+#        Kconfig branch BUILTIN punya (menu "KernelSU - SUSFS",
+#        config KSU_SUSFS, default y). Jadi error itu = yang
+#        ke-checkout itu MAIN, bukan builtin. setup.sh git.zako
+#        adalah sumber yang salah — JANGAN dipakai lagi.
+#        Perbaikan: step Integrate sekarang clone LANGSUNG dari
+#        GitHub SukiSU-Nova, branch builtin:
+#        git clone --depth 1 --branch builtin
+#        https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+#        lalu buat symlink + entri Makefile/Kconfig sendiri
+#        (cara yang sama seperti setup.sh, tanpa setup.sh).
+#        Kedua: CONFIG_KSU_TAMPER_SYSCALL_TABLE TIDAK ADA di
+#        Kconfig builtin NOR main SukiSU-Nova yang sebenarnya —
+#        itu cuma ada di Kconfig REFERENSI dari backslashxx di
+#        sukisu.org. Jadi TAMPER bukan jalan utama di sini;
+#        manual hook adalah jalan utama buat builtin, dan step
+#        manual hook sekarang jalan kalau TAMPER tidak ada di
+#        Kconfig, bukan cuma kalau input TAMPER=false.
+#  [NEW] SukiSU Ultra resmi ganti nama jadi SukiSU Nova v3.0.0
+#        (17 Nov 2026), akun GitHub ShirkNeko sempat di-ban
+#        jadi release lama hilang. Nova v3.0.0 punya Built-in
+#        Zygisk (NyaZygisk) — ZygiskNext kemungkinan tidak
+#        perlu lagi. Manager baru: com.sukisu.nova.
+#  [OK]  set_memory.h -- SELESAI 2026-11-29, TIDAK perlu backport
+#        di build ini. Peringatan "kernels below 4.19 need
+#        set_memory.h backported" di README SukiSU ada di bagian
+#        KPM Support, dan Kconfig KPM berbunyi "depends on KSU
+#        && 64BIT" -- KPM tidak bisa nyala di 32-bit, jadi
+#        set_memory.h tidak dibutuhkan di sini. Step di bawah
+#        tetap jaga-jaga: kalau kode SukiSU yang ter-checkout
+#        ternyata memanggil set_memory_*() dan
+#        include/linux/set_memory.h tidak ada, file itu dibuat
+#        dari header generik 4.19 (stub ro/rw/x/nx yang return 0
+#        kalau CONFIG_ARCH_HAS_SET_MEMORY tidak diset).
+#        Kalau tidak ada yang memanggilnya, step itu skip.
+#  [OK]  zImage vs Image -- SELESAI 2026-11-29. ARM 32-bit pakai
+#        zImage (self-extracting, decompressor built-in), bukan
+#        Image arm64 yang tanpa decompressor. `make zImage`
+#        juga membangun Image dulu di arch/arm/boot/, jadi
+#        kedua file di-upload sebagai artefak; AnyKernel3
+#        tetap memakai zImage.
+#  [OK]  Manual hook -- DIPERBARUI 2026-11-29 09:17. Bukan lagi
+#        "fallback kalau TAMPER off", tapi JALAN UTAMA buat
+#        builtin, karena TAMPER ternyata TIDAK ADA di Kconfig
+#        SukiSU-Nova yang sebenarnya. Step "Apply manual hooks"
+#        sekarang jalan kecuali TAMPER benar-benar ada di Kconfig
+#        DAN di-enable. Hook: execve di fs/exec.c
+#        (do_execveat_common), faccessat 4.14 di fs/open.c,
+#        newfstatat + fstatat64 di fs/stat.c, newfstat ret_hook
+#        + fstat64 ret_hook, dan reboot di kernel/reboot.c.
+#        slow_avc_audit sengaja tidak dipasang: opsional,
+#        "mostly only for ARM32 and can be handled in userspace".
+# Cara pakai: taruh file ini sebagai
+# .github/workflows/build-kernel-sukisu-ultra.yml di repo
+# kernel source lo, lalu Run workflow. Backup boot.img dulu.
+# ============================================================
+
 name: Build Kernel - SukiSU Ultra (A032F 32-bit) [WIP]
 
 on:
@@ -152,13 +260,18 @@ jobs:
           echo "--- Kconfig SukiSU (grep KSU/SUSFS) ---"
           grep -E 'config KSU|config KPM' drivers/kernelsu/Kconfig || true
           if [ "$SUKISU_BRANCH" = "builtin" ]; then
-            grep -q 'CONFIG_KSU_SUSFS' drivers/kernelsu/Kconfig || {
-              echo "ERROR: CONFIG_KSU_SUSFS tidak ada di drivers/kernelsu/Kconfig — branch builtin tidak terpasang dengan benar" >&2
+            # PENTING: di file Kconfig, namanya ditulis "config KSU_SUSFS",
+            # BUKAN "CONFIG_KSU_SUSFS" (prefix CONFIG_ cuma ada di .config).
+            # grep lama pakai CONFIG_KSU_SUSFS — itu SELALU gagal, bahkan
+            # di builtin yang benar. Itu penyebab error yang muncul
+            # dua kali (2026-11-29 09:17 dan 09:54). Diperbaiki di sini.
+            grep -q 'config KSU_SUSFS' drivers/kernelsu/Kconfig || {
+              echo "ERROR: config KSU_SUSFS tidak ada di drivers/kernelsu/Kconfig — branch builtin tidak terpasang dengan benar" >&2
               echo "Branch: $(git -C KernelSU rev-parse --abbrev-ref HEAD), commit: $(git -C KernelSU rev-parse --short HEAD)" >&2
               grep -E 'KSU|SUSFS' drivers/kernelsu/Kconfig || true
               exit 1
             }
-            echo "CONFIG_KSU_SUSFS ADA — builtin terpasang benar."
+            echo "config KSU_SUSFS ADA — builtin terpasang benar."
           fi
           # TAMPER: TIDAK ADA di Kconfig SukiSU-Nova builtin/main
           # yang sebenarnya (hanya di Kconfig referensi backslashxx).
