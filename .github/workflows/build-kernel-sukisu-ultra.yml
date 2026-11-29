@@ -1,0 +1,552 @@
+name: Build Kernel - SukiSU Ultra (A032F 32-bit) [WIP]
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: 'Kernel defconfig name'
+        required: true
+        default: 'a3core_eur_open_defconfig'
+      filesystem:
+        description: 'Filesystem support variant'
+        required: true
+        type: choice
+        options:
+          - EROFS
+          - EXT4
+        default: EROFS
+      sukisuBranch:
+        description: 'SukiSU branch (builtin = manual hooks + SUSFS built-in)'
+        required: true
+        type: choice
+        options:
+          - builtin
+          - main
+        default: builtin
+      enableTamperSyscallTable:
+        description: 'Enable CONFIG_KSU_TAMPER_SYSCALL_TABLE (recommended for 4.14 ARM32, skips manual hooks)'
+        required: true
+        type: boolean
+        default: true
+      enableSusfs:
+        description: 'Enable CONFIG_KSU_SUSFS (only meaningful on builtin branch)'
+        required: true
+        type: boolean
+        default: true
+      disableCm4Watchdog:
+        description: 'Disable PM_SYS/CM4 watchdog for reboot debugging'
+        required: true
+        type: boolean
+        default: false
+      isPermissive:
+        description: 'Force permissive SELinux kernel'
+        required: true
+        type: boolean
+        default: false
+      isFlashableZip:
+        description: 'Generate AnyKernel3 flashable zip'
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      ARCH: arm
+      KERNEL_ROOT: ${{ github.workspace }}
+      # ARM 32-bit toolchain (bukan aarch64 seperti workflow lama)
+      CROSS_COMPILE: "${{ github.workspace }}/toolchains/gcc-14.3/bin/arm-none-linux-gnueabihf-"
+      CLANG_TRIPLE: "arm-linux-gnueabihf-"
+      CC: clang
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Resolve build options
+        shell: bash
+        run: |
+          echo "DEFCONFIG=${{ inputs.defconfig }}" >> "$GITHUB_ENV"
+          echo "FILESYSTEM=${{ inputs.filesystem }}" >> "$GITHUB_ENV"
+          echo "SUKISU_BRANCH=${{ inputs.sukisuBranch }}" >> "$GITHUB_ENV"
+          echo "ENABLE_TAMPER=${{ inputs.enableTamperSyscallTable }}" >> "$GITHUB_ENV"
+          echo "ENABLE_SUSFS=${{ inputs.enableSusfs }}" >> "$GITHUB_ENV"
+          echo "ARCH=arm (32-bit) — target zImage, bukan Image arm64"
+          echo "Defconfig: ${{ inputs.defconfig }}"
+          echo "SukiSU branch: ${{ inputs.sukisuBranch }}"
+          echo "Tamper syscall table: ${{ inputs.enableTamperSyscallTable }}"
+          echo "SUSFS: ${{ inputs.enableSusfs }}"
+          # Sanity: 4.14 tree harusnya ada Makefile kernel 4.14
+          grep -m1 '^VERSION = 4' Makefile
+          grep -m1 '^PATCHLEVEL = 14' Makefile
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            make gcc g++ python3 bc libncurses-dev flex bison ccache \
+            libssl-dev libelf-dev libyaml-dev wget tar xz-utils zip unzip
+
+      - name: Setup GCC 14.3 ARM32 & Clang
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p toolchains/gcc-14.3 toolchains/clang-r383902b
+
+          # Clang sama seperti workflow lama (r383902b)
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/0e9e7035bf8ad42437c6156e5950eab13655b26c/clang-r383902b.tar.gz -O clang.tar.gz
+          tar -xf clang.tar.gz -C toolchains/clang-r383902b
+          rm clang.tar.gz
+
+          # URL TERVERIFIK 2026-11-29 (dipakai di banyak repo lain juga).
+          # Kalau 404, step ini gagal — itu disengaja, jangan di-skip diam-diam.
+          wget -q https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-linux-gnueabihf.tar.xz -O gcc.tar.xz
+          tar -xf gcc.tar.xz -C toolchains/gcc-14.3 --strip-components=1
+          rm gcc.tar.xz
+
+          echo "${{ github.workspace }}/toolchains/clang-r383902b/bin" >> "$GITHUB_PATH"
+          echo "${{ github.workspace }}/toolchains/gcc-14.3/bin" >> "$GITHUB_PATH"
+
+          "${CROSS_COMPILE}gcc" --version
+          clang --version
+          # Pastikan ini toolchain 32-bit, bukan arm64
+          "${CROSS_COMPILE}gcc" -dumpmachine
+
+      - name: Integrate SukiSU Ultra (builtin)
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          # Hapus snapshot KernelSU lama supaya tidak tercampur.
+          rm -rf KernelSU KernelSU-Next SukiSU SukiSU-Ultra
+          rm -f drivers/kernelsu
+
+          # SukiSU Nova docs (sukisu.org/guide/how-to-integrate):
+          #   curl .../kernel/setup.sh | bash -s builtin
+          # builtin = manual hooks, TIDAK pakai kprobes, dan
+          # sudah membawa SUSFS (CONFIG_KSU_SUSFS).
+          # main = kprobes/kretprobes, untuk GKI / LKM.
+          #
+          # PERINGATAN (temuan 2026-11-29): setup.sh yang ada di
+          # GitHub raw (SukiSU-Ultra main & SukiSU-Nova main,
+          # isinya IDENTIK) itu script LAMA. Dia clone
+          # git.zako.shirkneko.top:20004/shirkneko/SukiSU lalu
+          # `git checkout "$1" || echo "Checkout default branch"`.
+          # Jadi `bash -s builtin` TIDAK memilih branch builtin —
+          # dia coba checkout tag/commit "builtin", gagal, lalu
+          # diam-diam balik ke main. URL git.zako di bawah
+          # (dari docs resmi) kemungkinan script yang lebih baru,
+          # tapi tetap harus DIVERIFIKASI branch-nya setelah ini.
+          curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s "$SUKISU_BRANCH"
+
+          # Verifikasi branch yang benar-benar ter-checkout.
+          # Kalau input builtin tapi yang ke-checkout main, coba
+          # checkout builtin secara eksplisit — kalau itu juga
+          # gagal, build BERHENTI, jangan lanjut dengan branch salah.
+          if [ -d KernelSU/.git ]; then
+            echo "Branch ter-checkout: $(git -C KernelSU rev-parse --abbrev-ref HEAD)"
+            echo "Commit: $(git -C KernelSU rev-parse --short HEAD)"
+            if [ "$SUKISU_BRANCH" = "builtin" ]; then
+              CURRENT="$(git -C KernelSU rev-parse --abbrev-ref HEAD)"
+              if [ "$CURRENT" != "builtin" ]; then
+                echo "setup.sh tidak checkout builtin (dapat: $CURRENT), coba checkout builtin eksplisit..."
+                git -C KernelSU fetch origin builtin || true
+                git -C KernelSU checkout builtin || {
+                  echo "ERROR: branch builtin tidak ada / tidak bisa di-checkout di repo SukiSU ini" >&2
+                  git -C KernelSU branch -a || true
+                  exit 1
+                }
+                echo "Branch setelah checkout eksplisit: $(git -C KernelSU rev-parse --abbrev-ref HEAD)"
+              fi
+            fi
+          fi
+
+          # Verifikasi integrasi benar-benar masuk ke tree.
+          readlink -f drivers/kernelsu
+          test -f drivers/kernelsu/Kconfig
+          if [ "$SUKISU_BRANCH" = "builtin" ]; then
+            grep -q 'CONFIG_KSU_SUSFS' drivers/kernelsu/Kconfig || {
+              echo "ERROR: CONFIG_KSU_SUSFS tidak ada di drivers/kernelsu/Kconfig — branch builtin tidak terpasang dengan benar" >&2
+              grep -E 'KSU|SUSFS' drivers/kernelsu/Kconfig || true
+              exit 1
+            }
+          fi
+          grep -q 'KSU_TAMPER_SYSCALL_TABLE' drivers/kernelsu/Kconfig && echo "KSU_TAMPER_SYSCALL_TABLE tersedia di Kconfig" || echo "NOTE: KSU_TAMPER_SYSCALL_TABLE tidak ada di Kconfig branch ini — perlu cek manual besok"
+
+      - name: Check set_memory.h (kernel < 4.19) — only needed for KPM
+        shell: bash
+        run: |
+          # Selesai riset 2026-11-29: set_memory.h hanya dibutuhkan KPM,
+          # dan KPM "depends on KSU && 64BIT" (lihat Kconfig SukiSU),
+          # jadi di build 32-bit ini KPM mati dan backport tidak perlu.
+          # Jaga-jaga saja: kalau kode SukiSU yang ter-checkout ternyata
+          # memanggil set_memory_*() dan headernya tidak ada, buat
+          # include/linux/set_memory.h dari header generik 4.19.
+          # Isinya stub ro/rw/x/nx yang return 0 kalau
+          # CONFIG_ARCH_HAS_SET_MEMORY tidak diset — cukup untuk compile.
+          if [ -f include/linux/set_memory.h ]; then
+            echo "set_memory.h sudah ada, tidak perlu backport."
+            exit 0
+          fi
+          if grep -rq 'set_memory_' drivers/kernelsu/ KernelSU/kernel/ 2>/dev/null; then
+            echo "SukiSU memanggil set_memory_* — buat include/linux/set_memory.h (generik 4.19)."
+            cat > include/linux/set_memory.h <<'EOF'
+          /* SPDX-License-Identifier: GPL-2.0-only */
+          #ifndef _LINUX_SET_MEMORY_H_
+          #define _LINUX_SET_MEMORY_H_
+          #ifdef CONFIG_ARCH_HAS_SET_MEMORY
+          #include <asm/set_memory.h>
+          #else
+          static inline int set_memory_ro(unsigned long addr, int numpages) { return 0; }
+          static inline int set_memory_rw(unsigned long addr, int numpages) { return 0; }
+          static inline int set_memory_x(unsigned long addr, int numpages) { return 0; }
+          static inline int set_memory_nx(unsigned long addr, int numpages) { return 0; }
+          #endif
+          #endif /* _LINUX_SET_MEMORY_H_ */
+          EOF
+            test -f include/linux/set_memory.h
+            echo "set_memory.h generik 4.19 dibuat."
+          else
+            echo "SukiSU tidak memanggil set_memory_* di tree ini dan KPM mati (32-bit) — backport tidak diperlukan."
+          fi
+
+      - name: Backport path_umount (kernel < 5.9)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # path_umount() baru ada di Linux 5.9. KernelSU pakai itu
+          # untuk unmount mount-nya sendiri sebelum app cek root.
+          # Tanpa backport, "Umount modules" diam-diam tidak jalan.
+          # Patch di bawah dari kernelsu.org/guide/how-to-integrate-for-non-gki
+          # (can_umount + path_umount di fs/namespace.c).
+          if grep -q 'int path_umount' fs/namespace.c; then
+            echo "path_umount sudah ada / sudah di-backport."
+            exit 0
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('fs/namespace.c')
+          text = path.read_text()
+          anchor = "/*\n * Now umount can handle mount points as well as block devices."
+          if anchor not in text:
+              raise SystemExit('Anchor untuk path_umount tidak ditemukan di fs/namespace.c — patch manual besok, tree Samsung ini beda layout')
+          patch = '''static int can_umount(const struct path *path, int flags)
+          {
+          \tstruct mount *mnt = real_mount(path->mnt);
+          +
+          \tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+          \t\treturn -EINVAL;
+          +
+          \tif (!may_mount())
+          \t\treturn -EPERM;
+          +
+          \tif (path->dentry != path->mnt->mnt_root)
+          \t\treturn -EINVAL;
+          +
+          \tif (!check_mnt(mnt))
+          \t\treturn -EINVAL;
+          +
+          \tif (mnt->mnt.mnt_flags & MNT_LOCKED)
+          \t\treturn -EINVAL;
+          +
+          \tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+          \t\treturn -EPERM;
+          +
+          \treturn 0;
+          +}
+          +
+          +int path_umount(struct path *path, int flags)
+          +{
+          \tstruct mount *mnt = real_mount(path->mnt);
+          \tint ret;
+          +
+          \tret = can_umount(path, flags);
+          \tif (!ret)
+          \t\tret = do_umount(mnt, flags);
+          +
+          \t/* we mustn't call path_put() as that would clear mnt_expiry_mark */
+          \tdput(path->dentry);
+          \tmntput_no_expire(mnt);
+          \treturn ret;
+          +}
+          +
+          '''
+          # Patch di atas ditulis dengan '+' di awal baris supaya
+          # jelas ini hasil backport; bersihkan '+' itu sebelum insert.
+          patch = '\n'.join(line[1:] if line.startswith('+') else line for line in patch.splitlines()) + '\n'
+          path.write_text(text.replace(anchor, patch + anchor, 1))
+          print('path_umount backport dimasukkan ke fs/namespace.c')
+          PY
+          grep -q 'int path_umount' fs/namespace.c
+          grep -q 'static int can_umount' fs/namespace.c
+          echo "path_umount backport OK"
+
+      - name: Apply manual hooks (fallback if TAMPER off)
+        if: ${{ inputs.enableTamperSyscallTable == false }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Fallback kalau CONFIG_KSU_TAMPER_SYSCALL_TABLE tidak dipakai.
+          # Patch dari panduan resmi SukiSU Nova, sukisu.org/guide/how-to-integrate
+          # (builtin branch). TAMPER=y sudah menggantikan hook-hook ini,
+          # jadi step ini DI-SKIP kalau TAMPER nyala — jangan pasang keduanya.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def insert_before(path, func_marker, anchor, patch):
+              p = Path(path)
+              text = p.read_text()
+              start = text.find(func_marker)
+              if start < 0:
+                  raise SystemExit(f'{path}: fungsi {func_marker!r} tidak ditemukan — patch manual besok, tree Samsung ini beda layout')
+              pos = text.find(anchor, start)
+              if pos < 0:
+                  raise SystemExit(f'{path}: anchor {anchor!r} tidak ditemukan setelah {func_marker!r}')
+              if patch.strip().splitlines()[1].strip() in text[start:pos + 2000]:
+                  print(f'{path}: hook sudah ada, skip')
+                  return
+              p.write_text(text[:pos] + patch + text[pos:])
+              print(f'{path}: hook dipasang setelah {func_marker}')
+
+          # 1. execve — fs/exec.c, do_execveat_common (3.19+)
+          insert_before('fs/exec.c', 'static int do_execveat_common',
+              '\tif (IS_ERR(filename))',
+              '#ifdef CONFIG_KSU\n'
+              '\textern int ksu_handle_execveat(int *, struct filename **, void *, void *, int *);\n'
+              '\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n'
+              '#endif\n\n')
+          # 2. faccessat 4.14 — fs/open.c
+          insert_before('fs/open.c', 'SYSCALL_DEFINE3(faccessat',
+              '\tif (mode & ~S_IRWXO)',
+              '#ifdef CONFIG_KSU\n'
+              '\textern int ksu_handle_faccessat(int *, const char __user **, int *, int *);\n'
+              '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n'
+              '#endif\n\n')
+          # 3. newfstatat — fs/stat.c (plus fstatat64 untuk 32-bit)
+          insert_before('fs/stat.c', 'SYSCALL_DEFINE4(newfstatat',
+              '\terror = vfs_fstatat(dfd, filename, &stat, flag);',
+              '#ifdef CONFIG_KSU\n'
+              '\textern int ksu_handle_stat(int *, const char __user **, int *);\n'
+              '\tksu_handle_stat(&dfd, &filename, &flag);\n'
+              '#endif\n\n')
+          insert_before('fs/stat.c', 'SYSCALL_DEFINE4(fstatat64',
+              '\terror = vfs_fstatat(dfd, filename, &stat, flag);',
+              '#ifdef CONFIG_KSU // for 32-bit\n'
+              '\textern int ksu_handle_stat(int *, const char __user **, int *);\n'
+              '\tksu_handle_stat(&dfd, &filename, &flag);\n'
+              '#endif\n\n')
+          # 4. newfstat ret_hook — fs/stat.c (plus fstat64 ret untuk 32-bit)
+          insert_before('fs/stat.c', 'SYSCALL_DEFINE2(newfstat',
+              '\treturn error;',
+              '#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\n'
+              '#pragma GCC diagnostic push\n'
+              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
+              '\textern void ksu_handle_newfstat_ret(unsigned int *, struct stat __user **);\n'
+              '\tksu_handle_newfstat_ret(&fd, &statbuf);\n'
+              '#pragma GCC diagnostic pop\n'
+              '#endif\n\n')
+          insert_before('fs/stat.c', 'SYSCALL_DEFINE2(fstat64',
+              '\treturn error;',
+              '#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD) // for 32-bit\n'
+              '#pragma GCC diagnostic push\n'
+              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
+              '\textern void ksu_handle_fstat64_ret(unsigned long *, struct stat64 __user **);\n'
+              '\tksu_handle_fstat64_ret(&fd, &statbuf);\n'
+              '#pragma GCC diagnostic pop\n'
+              '#endif\n\n')
+          # 5. reboot — kernel/reboot.c (3.18+)
+          insert_before('kernel/reboot.c', 'SYSCALL_DEFINE4(reboot',
+              '\t/* We only trust the superuser',
+              '#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\n'
+              '\textern int ksu_handle_sys_reboot(int, int, unsigned int, void __user **);\n'
+              '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n'
+              '#endif\n\n')
+          print('Manual hooks OK')
+          PY
+          # Verifikasi semua hook masuk
+          grep -q 'ksu_handle_execveat' fs/exec.c
+          grep -q 'ksu_handle_faccessat' fs/open.c
+          grep -q 'ksu_handle_stat' fs/stat.c
+          grep -q 'ksu_handle_newfstat_ret' fs/stat.c
+          grep -q 'ksu_handle_sys_reboot' kernel/reboot.c
+          echo "Manual hook fallback OK"
+
+      - name: Disable CM4 watchdog for diagnostic build
+        if: ${{ inputs.disableCm4Watchdog == true }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path('drivers/watchdog/sprd_pmic_wdt.c')
+          text = path.read_text()
+
+          start = text.find('static bool sprd_pimc_wdt_en(void)')
+          end = text.find('static const struct of_device_id', start)
+          if start < 0 or end < 0:
+              raise SystemExit(f'Could not locate sprd_pimc_wdt_en() in {path}')
+
+          block = text[start:end]
+          old = '\treturn true;'
+          new = '\treturn false; /* diagnostic: disable PM_SYS/CM4 watchdog */'
+          if old not in block:
+              raise SystemExit('Expected final return true in sprd_pimc_wdt_en() not found')
+
+          block = block.replace(old, new, 1)
+          path.write_text(text[:start] + block + text[end:])
+          PY
+
+          sed -n '/static bool sprd_pimc_wdt_en/,/static const struct of_device_id/p' \
+            drivers/watchdog/sprd_pmic_wdt.c | tail -n 18
+
+      - name: Configure kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          make -C "$KERNEL_ROOT" O="$KERNEL_ROOT/out" ARCH="$ARCH" "$DEFCONFIG"
+
+          chmod +x scripts/config
+
+          # SukiSU core. JANGAN enable KSU_MANUAL_HOOK /
+          # KSU_TRACEPOINT_HOOK — sudah tidak ada di SukiSU Nova.
+          scripts/config --file out/.config -e KSU
+
+          # Non-GKI wajib
+          scripts/config --file out/.config -e KALLSYMS
+          scripts/config --file out/.config -e KALLSYMS_ALL
+
+          # KPM butuh kernel 64-bit — WAJIB mati di 32-bit.
+          scripts/config --file out/.config -d KPM || true
+
+          # SUSFS (builtin branch sudah bawa ini)
+          if [ "${ENABLE_SUSFS:-true}" = "true" ] && [ "$SUKISU_BRANCH" = "builtin" ]; then
+            scripts/config --file out/.config -e KSU_SUSFS || echo "KSU_SUSFS tidak bisa di-enable — cek Kconfig branch ini besok"
+          fi
+
+          # Tamper syscall table — direkomendasikan untuk 3.0~4.14 ARM.
+          # Kalau nyala, manual hook execve/faccessat/newfstatat/
+          # newfstat ret/reboot/slow_avc_audit boleh di-skip.
+          if [ "${ENABLE_TAMPER:-true}" = "true" ]; then
+            scripts/config --file out/.config -e KSU_TAMPER_SYSCALL_TABLE || echo "KSU_TAMPER_SYSCALL_TABLE tidak bisa di-enable — fallback manual hook besok"
+          fi
+
+          # Filesystem variant. EXT4 sudah didukung tree ini;
+          # varian EXT4 hanya mematikan EROFS dari config akhir.
+          case "$FILESYSTEM" in
+            EROFS)
+              scripts/config --file out/.config -e EROFS_FS
+              scripts/config --file out/.config -e EROFS_FS_XATTR
+              scripts/config --file out/.config -e EROFS_FS_POSIX_ACL
+              scripts/config --file out/.config -e EROFS_FS_SECURITY
+              scripts/config --file out/.config -e EROFS_FS_ZIP
+              scripts/config --file out/.config -e EROFS_FS_ARMV8_ACCELERATED_LZ4
+              scripts/config --file out/.config --set-val EROFS_FS_CLUSTER_PAGE_LIMIT 1
+              ;;
+            EXT4)
+              scripts/config --file out/.config -e EXT4_FS
+              scripts/config --file out/.config -e EXT4_FS_POSIX_ACL
+              scripts/config --file out/.config -e EXT4_FS_SECURITY
+              scripts/config --file out/.config -e EXT4_ENCRYPTION
+              scripts/config --file out/.config -e EXT4_FS_ENCRYPTION
+
+              scripts/config --file out/.config -d EROFS_FS
+              scripts/config --file out/.config -d EROFS_FS_XATTR || true
+              scripts/config --file out/.config -d EROFS_FS_POSIX_ACL || true
+              scripts/config --file out/.config -d EROFS_FS_SECURITY || true
+              scripts/config --file out/.config -d EROFS_FS_ZIP || true
+              scripts/config --file out/.config -d EROFS_FS_ARMV8_ACCELERATED_LZ4 || true
+              ;;
+            *)
+              echo "Unsupported filesystem: $FILESYSTEM" >&2
+              exit 2
+              ;;
+          esac
+
+          make -C "$KERNEL_ROOT" O="$KERNEL_ROOT/out" ARCH="$ARCH" olddefconfig
+
+          # Fail fast kalau config inti hilang setelah olddefconfig.
+          grep -qx 'CONFIG_KSU=y' out/.config || { echo 'CONFIG_KSU=y hilang setelah olddefconfig' >&2; exit 1; }
+          grep -qx 'CONFIG_KALLSYMS=y' out/.config || { echo 'CONFIG_KALLSYMS=y hilang' >&2; exit 1; }
+          grep -qx 'CONFIG_KALLSYMS_ALL=y' out/.config || { echo 'CONFIG_KALLSYMS_ALL=y hilang' >&2; exit 1; }
+          if grep -qx 'CONFIG_KPM=y' out/.config; then
+            echo 'CONFIG_KPM=y aktif di kernel 32-bit — ini salah, harusnya mati' >&2
+            exit 1
+          fi
+
+          echo "===== SukiSU config ====="
+          grep -E '^CONFIG_KSU|^# CONFIG_KSU' out/.config || true
+          echo "===== SUSFS / Tamper ====="
+          grep -E '^CONFIG_KSU_SUSFS|^# CONFIG_KSU_SUSFS|^CONFIG_KSU_TAMPER|^# CONFIG_KSU_TAMPER' out/.config || true
+          echo "===== Filesystem config ====="
+          grep -E '^CONFIG_(EROFS|EXT4)|^# CONFIG_(EROFS|EXT4)' out/.config || true
+
+      - name: Patch permissive
+        if: ${{ inputs.isPermissive == true }}
+        run: |
+          TARGET_BRANCH="KernelSU-permissive"
+          git fetch --depth 1 origin "$TARGET_BRANCH"
+          git checkout FETCH_HEAD -- security/selinux/hooks.c
+          git checkout FETCH_HEAD -- security/selinux/selinuxfs.c
+          echo "Permissive patch applied from $TARGET_BRANCH"
+
+      - name: Build kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          export KBUILD_BUILD_HOST="$(. /etc/os-release && echo ${NAME}-${VERSION_ID})"
+          export KBUILD_BUILD_TIMESTAMP="$(date -u -R)"
+
+          # Ignore YAML dtc helpers unavailable in this old vendor tree.
+          sed -i '/yamltree.o/d' scripts/dtc/Makefile || true
+          sed -i '/dt_to_yaml/d' scripts/dtc/dtc.c || true
+
+          # ARM 32-bit: target utama zImage. Image (uncompressed)
+          # juga dicoba kalau tree ini menyediakannya.
+          make -C "$KERNEL_ROOT" O="$KERNEL_ROOT/out" -j"$(nproc)" \
+            ARCH="$ARCH" CC="$CC" CROSS_COMPILE="$CROSS_COMPILE" \
+            CLANG_TRIPLE="$CLANG_TRIPLE" zImage
+
+          test -s "$KERNEL_ROOT/out/arch/arm/boot/zImage"
+          ls -lh "$KERNEL_ROOT/out/arch/arm/boot/zImage"
+          ls -lh "$KERNEL_ROOT/out/arch/arm/boot/Image" || echo "Image (uncompressed) tidak dihasilkan — wajar untuk ARM 32-bit, zImage yang dipakai"
+
+      - name: Build AnyKernel3 Flashable Zip
+        if: ${{ inputs.isFlashableZip == true }}
+        shell: bash
+        run: |
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git AK3
+          cp "$KERNEL_ROOT/out/arch/arm/boot/zImage" AK3/
+
+          cd AK3
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' anykernel.sh
+          sed -i "s/kernel.string=.*/kernel.string=A032F-${FILESYSTEM}-SukiSU-Ultra by VildanG/g" anykernel.sh
+          sed -i 's|BLOCK=.*|BLOCK=auto;|g' anykernel.sh
+          sed -i 's/IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=0;/g' anykernel.sh
+          sed -i '/# init.rc/,/append_file fstab.tuna.*/d' anykernel.sh
+
+          zip -r9 "../A032F-${FILESYSTEM}-SukiSU-Ultra.zip" . -x '.git/*' '.github/*'
+          cd ..
+          ls -lh "A032F-${FILESYSTEM}-SukiSU-Ultra.zip"
+
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-zImage-${{ env.FILESYSTEM }}-SukiSU-Ultra
+          path: |
+            ${{ github.workspace }}/out/arch/arm/boot/zImage
+            ${{ github.workspace }}/out/arch/arm/boot/Image
+            ${{ github.workspace }}/out/.config
+          retention-days: 7
+
+      - name: Upload AnyKernel3 Zip
+        if: ${{ inputs.isFlashableZip == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-${{ env.FILESYSTEM }}-SukiSU-Ultra
+          path: ${{ github.workspace }}/A032F-${{ env.FILESYSTEM }}-SukiSU-Ultra.zip
+          retention-days: 7
