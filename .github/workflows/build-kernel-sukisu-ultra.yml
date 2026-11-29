@@ -1,9 +1,17 @@
 # ============================================================
 # WIP / DRAFT — JANGAN FLASH DULU (dibuat 2026-11-28 malam)
 # Build Kernel SukiSU Ultra (SukiSU Nova) — Samsung A03 Core A032F
-# Kernel 4.14 non-GKI, 32-bit penuh:
-#   uname -m = armv8l, ro.product.cpu.abi = armeabi-v7a
-#   ARCH=arm, target zImage (arch/arm/boot/zImage)
+# Kernel 4.14 non-GKI, tree ARM64 (bukan ARM32):
+#   defconfig a3core_eur_open_defconfig HANYA ada di
+#   arch/arm64/configs/, TIDAK ada di arch/arm/configs/.
+#   build_kernel.sh repo ini juga ARCH=arm64, output Image.
+#   ARCH=arm64, target Image (arch/arm64/boot/Image).
+#   PERINGATAN: HP Masale (stock) uname -m = armv8l (32-bit),
+#   tapi repo kernelworkspaces ini adalah tree arm64
+#   (IverCoder, LOCALVERSION KSUNextSusFS). Build ini HANYA
+#   untuk menghasilkan Image — JANGAN FLASH tanpa persetujuan
+#   eksplisit dan backup boot.img, karena kernel arm64 di
+#   perangkat yang vendor-nya 32-bit berisiko tidak boot.
 #
 # Status riset (update 2026-11-29 pagi, semua TODO tertutup):
 #  [OK]  builtin branch = manual hooks, bawa SUSFS sendiri
@@ -35,6 +43,18 @@
 #        URL di docs (git.zako.../raw/branch/main/kernel/setup.sh)
 #        kemungkinan script yang lebih baru — tetap pakai itu
 #        sebagai sumber utama, dengan verifikasi di atas.
+#  [FIX 2026-11-29 11:13 — error Configure: Can't find default
+#        configuration "arch/arm/configs/a3core_eur_open_defconfig"!
+#        Penyebab: workflow pakai ARCH=arm, jadi make cari
+#        defconfig di arch/arm/configs/ — padahal file itu
+#        HANYA ada di arch/arm64/configs/ (13 file, termasuk
+#        a3core_eur_open_defconfig, sprd_sharkl3_defconfig).
+#        Repo kernelworkspaces adalah tree arm64 4.14.199
+#        (CONFIG_ARM64=y, CONFIG_64BIT=y, BSP_BUILD_FAMILY=
+#        sharkl3, build_kernel.sh ARCH=arm64, output Image).
+#        Perbaikan: seluruh workflow diubah ke ARCH=arm64,
+#        toolchain aarch64, target Image, manual hook versi
+#        arm64 (tanpa fstatat64/fstat64 yang cuma ada di 32-bit).
 #  [FIX 2026-11-29 09:54 — error SAMA muncul lagi, penyebab
 #        sebenarnya: grep gw yang salah, bukan branch-nya]
 #        Di file Kconfig, opsinya ditulis "config KSU_SUSFS",
@@ -84,12 +104,10 @@
 #        dari header generik 4.19 (stub ro/rw/x/nx yang return 0
 #        kalau CONFIG_ARCH_HAS_SET_MEMORY tidak diset).
 #        Kalau tidak ada yang memanggilnya, step itu skip.
-#  [OK]  zImage vs Image -- SELESAI 2026-11-29. ARM 32-bit pakai
-#        zImage (self-extracting, decompressor built-in), bukan
-#        Image arm64 yang tanpa decompressor. `make zImage`
-#        juga membangun Image dulu di arch/arm/boot/, jadi
-#        kedua file di-upload sebagai artefak; AnyKernel3
-#        tetap memakai zImage.
+#  [OK]  Image vs zImage -- DIPERBARUI 2026-11-29 11:13. Tree ini
+#        ARM64, jadi targetnya Image (arch/arm64/boot/Image),
+#        bukan zImage (itu ARM 32-bit). `make Image` adalah
+#        yang dipakai build_kernel.sh repo ini juga.
 #  [OK]  Manual hook -- DIPERBARUI 2026-11-29 09:17. Bukan lagi
 #        "fallback kalau TAMPER off", tapi JALAN UTAMA buat
 #        builtin, karena TAMPER ternyata TIDAK ADA di Kconfig
@@ -97,8 +115,9 @@
 #        sekarang jalan kecuali TAMPER benar-benar ada di Kconfig
 #        DAN di-enable. Hook: execve di fs/exec.c
 #        (do_execveat_common), faccessat 4.14 di fs/open.c,
-#        newfstatat + fstatat64 di fs/stat.c, newfstat ret_hook
-#        + fstat64 ret_hook, dan reboot di kernel/reboot.c.
+#        newfstatat di fs/stat.c, newfstat ret_hook,
+#        dan reboot di kernel/reboot.c (versi arm64, tanpa
+#        fstatat64/fstat64 yang cuma ada di 32-bit).
 #        slow_avc_audit sengaja tidak dipasang: opsional,
 #        "mostly only for ARM32 and can be handled in userspace".
 # Cara pakai: taruh file ini sebagai
@@ -106,7 +125,7 @@
 # kernel source lo, lalu Run workflow. Backup boot.img dulu.
 # ============================================================
 
-name: Build Kernel - SukiSU Ultra (A032F 32-bit) [WIP]
+name: Build Kernel - SukiSU Ultra (A032F arm64) [WIP]
 
 on:
   workflow_dispatch:
@@ -161,11 +180,11 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     env:
-      ARCH: arm
+      ARCH: arm64
       KERNEL_ROOT: ${{ github.workspace }}
-      # ARM 32-bit toolchain (bukan aarch64 seperti workflow lama)
-      CROSS_COMPILE: "${{ github.workspace }}/toolchains/gcc-14.3/bin/arm-none-linux-gnueabihf-"
-      CLANG_TRIPLE: "arm-linux-gnueabihf-"
+      # ARM64 toolchain — tree ini arm64, bukan arm 32-bit
+      CROSS_COMPILE: "${{ github.workspace }}/toolchains/gcc-14.3/bin/aarch64-none-linux-gnu-"
+      CLANG_TRIPLE: "aarch64-linux-gnu-"
       CC: clang
 
     steps:
@@ -183,7 +202,7 @@ jobs:
           echo "SUKISU_BRANCH=${{ inputs.sukisuBranch }}" >> "$GITHUB_ENV"
           echo "ENABLE_TAMPER=${{ inputs.enableTamperSyscallTable }}" >> "$GITHUB_ENV"
           echo "ENABLE_SUSFS=${{ inputs.enableSusfs }}" >> "$GITHUB_ENV"
-          echo "ARCH=arm (32-bit) — target zImage, bukan Image arm64"
+          echo "ARCH=arm64 — target Image (arch/arm64/boot/Image)"
           echo "Defconfig: ${{ inputs.defconfig }}"
           echo "SukiSU branch: ${{ inputs.sukisuBranch }}"
           echo "Tamper syscall table: ${{ inputs.enableTamperSyscallTable }}"
@@ -199,7 +218,7 @@ jobs:
             make gcc g++ python3 bc libncurses-dev flex bison ccache \
             libssl-dev libelf-dev libyaml-dev wget tar xz-utils zip unzip
 
-      - name: Setup GCC 14.3 ARM32 & Clang
+      - name: Setup GCC 14.3 ARM64 & Clang
         shell: bash
         run: |
           set -euxo pipefail
@@ -210,9 +229,9 @@ jobs:
           tar -xf clang.tar.gz -C toolchains/clang-r383902b
           rm clang.tar.gz
 
-          # URL TERVERIFIK 2026-11-29 (dipakai di banyak repo lain juga).
+          # URL ARM64 14.3.rel1 — pola sama dengan ARM32, ganti triple.
           # Kalau 404, step ini gagal — itu disengaja, jangan di-skip diam-diam.
-          wget -q https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-linux-gnueabihf.tar.xz -O gcc.tar.xz
+          wget -q https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-x86_64-aarch64-none-linux-gnu.tar.xz -O gcc.tar.xz
           tar -xf gcc.tar.xz -C toolchains/gcc-14.3 --strip-components=1
           rm gcc.tar.xz
 
@@ -221,7 +240,7 @@ jobs:
 
           "${CROSS_COMPILE}gcc" --version
           clang --version
-          # Pastikan ini toolchain 32-bit, bukan arm64
+          # Pastikan ini toolchain aarch64
           "${CROSS_COMPILE}gcc" -dumpmachine
 
       - name: Integrate SukiSU Ultra (builtin)
@@ -442,20 +461,14 @@ jobs:
               '\textern int ksu_handle_faccessat(int *, const char __user **, int *, int *);\n'
               '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n'
               '#endif\n\n')
-          # 3. newfstatat — fs/stat.c (plus fstatat64 untuk 32-bit)
+          # 3. newfstatat — fs/stat.c (arm64: tanpa fstatat64/fstat64 32-bit)
           insert_before('fs/stat.c', 'SYSCALL_DEFINE4(newfstatat',
               '\terror = vfs_fstatat(dfd, filename, &stat, flag);',
               '#ifdef CONFIG_KSU\n'
               '\textern int ksu_handle_stat(int *, const char __user **, int *);\n'
               '\tksu_handle_stat(&dfd, &filename, &flag);\n'
               '#endif\n\n')
-          insert_before('fs/stat.c', 'SYSCALL_DEFINE4(fstatat64',
-              '\terror = vfs_fstatat(dfd, filename, &stat, flag);',
-              '#ifdef CONFIG_KSU // for 32-bit\n'
-              '\textern int ksu_handle_stat(int *, const char __user **, int *);\n'
-              '\tksu_handle_stat(&dfd, &filename, &flag);\n'
-              '#endif\n\n')
-          # 4. newfstat ret_hook — fs/stat.c (plus fstat64 ret untuk 32-bit)
+          # 4. newfstat ret_hook — fs/stat.c
           insert_before('fs/stat.c', 'SYSCALL_DEFINE2(newfstat',
               '\treturn error;',
               '#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\n'
@@ -463,15 +476,6 @@ jobs:
               '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
               '\textern void ksu_handle_newfstat_ret(unsigned int *, struct stat __user **);\n'
               '\tksu_handle_newfstat_ret(&fd, &statbuf);\n'
-              '#pragma GCC diagnostic pop\n'
-              '#endif\n\n')
-          insert_before('fs/stat.c', 'SYSCALL_DEFINE2(fstat64',
-              '\treturn error;',
-              '#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD) // for 32-bit\n'
-              '#pragma GCC diagnostic push\n'
-              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
-              '\textern void ksu_handle_fstat64_ret(unsigned long *, struct stat64 __user **);\n'
-              '\tksu_handle_fstat64_ret(&fd, &statbuf);\n'
               '#pragma GCC diagnostic pop\n'
               '#endif\n\n')
           # 5. reboot — kernel/reboot.c (3.18+)
@@ -535,7 +539,8 @@ jobs:
           scripts/config --file out/.config -e KALLSYMS
           scripts/config --file out/.config -e KALLSYMS_ALL
 
-          # KPM butuh kernel 64-bit — WAJIB mati di 32-bit.
+          # KPM dimatikan dulu untuk build pertama (bukan target
+          # build builtin+SUSFS ini, dan butuh patch KernelPatch).
           scripts/config --file out/.config -d KPM || true
 
           # SUSFS (builtin branch sudah bawa ini)
@@ -624,22 +629,21 @@ jobs:
           sed -i '/yamltree.o/d' scripts/dtc/Makefile || true
           sed -i '/dt_to_yaml/d' scripts/dtc/dtc.c || true
 
-          # ARM 32-bit: target utama zImage. Image (uncompressed)
-          # juga dicoba kalau tree ini menyediakannya.
+          # ARM64: target utama Image (uncompressed), seperti
+          # build_kernel.sh repo ini. Bukan zImage (itu ARM 32-bit).
           make -C "$KERNEL_ROOT" O="$KERNEL_ROOT/out" -j"$(nproc)" \
             ARCH="$ARCH" CC="$CC" CROSS_COMPILE="$CROSS_COMPILE" \
-            CLANG_TRIPLE="$CLANG_TRIPLE" zImage
+            CLANG_TRIPLE="$CLANG_TRIPLE" Image
 
-          test -s "$KERNEL_ROOT/out/arch/arm/boot/zImage"
-          ls -lh "$KERNEL_ROOT/out/arch/arm/boot/zImage"
-          ls -lh "$KERNEL_ROOT/out/arch/arm/boot/Image" || echo "Image (uncompressed) tidak dihasilkan — wajar untuk ARM 32-bit, zImage yang dipakai"
+          test -s "$KERNEL_ROOT/out/arch/arm64/boot/Image"
+          ls -lh "$KERNEL_ROOT/out/arch/arm64/boot/Image"
 
       - name: Build AnyKernel3 Flashable Zip
         if: ${{ inputs.isFlashableZip == true }}
         shell: bash
         run: |
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git AK3
-          cp "$KERNEL_ROOT/out/arch/arm/boot/zImage" AK3/
+          cp "$KERNEL_ROOT/out/arch/arm64/boot/Image" AK3/
 
           cd AK3
           sed -i 's/do.devicecheck=1/do.devicecheck=0/g' anykernel.sh
@@ -655,10 +659,9 @@ jobs:
       - name: Upload Kernel Image
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-zImage-${{ env.FILESYSTEM }}-SukiSU-Ultra
+          name: kernel-Image-${{ env.FILESYSTEM }}-SukiSU-Ultra
           path: |
-            ${{ github.workspace }}/out/arch/arm/boot/zImage
-            ${{ github.workspace }}/out/arch/arm/boot/Image
+            ${{ github.workspace }}/out/arch/arm64/boot/Image
             ${{ github.workspace }}/out/.config
           retention-days: 7
 
