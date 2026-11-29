@@ -47,6 +47,22 @@
 #        URL di docs (git.zako.../raw/branch/main/kernel/setup.sh)
 #        kemungkinan script yang lebih baru — tetap pakai itu
 #        sebagai sumber utama, dengan verifikasi di atas.
+#  [FIX 2026-11-29 16:20 — run #7 gagal di LINK vmlinux:
+#        fs/stat.c:399: undefined reference to
+#        'ksu_handle_newfstat_ret' (satu-satunya error,
+#        di SYSC_newfstat). Semua error compile sudah
+#        lewat — ini error link di akhir build.
+#        Penyebab: fungsi ksu_handle_newfstat_ret TIDAK ADA
+#        di SukiSU Nova builtin v3.0.0 — dicek langsung:
+#        grep di clone branch builtin (commit 4bec532)
+#        tidak ketemu, dan GitHub code search di repo
+#        SukiSU-Nova maupun tiann/KernelSU juga 0 hasil.
+#        Hook ret_hook newfstat itu cuma dibutuhkan untuk
+#        Android 16+ (rc injection), sedangkan HP ini
+#        Android 13 — jadi hook #4 dihapus dari step manual
+#        hooks (execve, faccessat, newfstatat, reboot tetap).
+#        Tanpa fungsi yang bisa di-link, hook itu tidak
+#        mungkin jalan dengan Nova v3.0.0 apapun caranya.
 #  [FIX 2026-11-29 15:49 — run #6 gagal di Build kernel,
 #        6 error di drivers/kernelsu (ksu_main.o), semuanya
 #        inkompatibilitas Nova v3.0.0 dengan kernel 4.14:
@@ -194,9 +210,12 @@
 #        sekarang jalan kecuali TAMPER benar-benar ada di Kconfig
 #        DAN di-enable. Hook: execve di fs/exec.c
 #        (do_execveat_common), faccessat 4.14 di fs/open.c,
-#        newfstatat di fs/stat.c, newfstat ret_hook,
+#        newfstatat di fs/stat.c,
 #        dan reboot di kernel/reboot.c (versi arm64, tanpa
 #        fstatat64/fstat64 yang cuma ada di 32-bit).
+#        newfstat ret_hook DIHAPUS 2026-11-29 16:20 (run #7):
+#        ksu_handle_newfstat_ret tidak ada di Nova v3.0.0,
+#        dan hook itu cuma perlu Android 16+ (HP ini Android 13).
 #        slow_avc_audit sengaja tidak dipasang: opsional,
 #        "mostly only for ARM32 and can be handled in userspace".
 # Cara pakai: taruh file ini sebagai
@@ -655,16 +674,12 @@ jobs:
               '\tksu_handle_stat(&dfd, &filename, &flag);\n'
               '#pragma GCC diagnostic pop\n'
               '#endif\n\n')
-          # 4. newfstat ret_hook — fs/stat.c
-          insert_before('fs/stat.c', 'SYSCALL_DEFINE2(newfstat',
-              '\treturn error;',
-              '#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\n'
-              '#pragma GCC diagnostic push\n'
-              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
-              '\textern void ksu_handle_newfstat_ret(unsigned int *, struct stat __user **);\n'
-              '\tksu_handle_newfstat_ret(&fd, &statbuf);\n'
-              '#pragma GCC diagnostic pop\n'
-              '#endif\n\n')
+          # 4. newfstat ret_hook — DIHAPUS 2026-11-29 16:20 (run #7):
+          #    hook ini memanggil ksu_handle_newfstat_ret(), tapi
+          #    fungsi itu TIDAK ADA di Nova builtin v3.0.0
+          #    (link error: undefined reference). Hook ini cuma
+          #    dibutuhkan Android 16+, HP ini Android 13.
+          #    JANGAN pasang lagi tanpa cek fungsi itu ada dulu.
           # 5. reboot — kernel/reboot.c (3.18+)
           insert_before('kernel/reboot.c', 'SYSCALL_DEFINE4(reboot',
               '\t/* We only trust the superuser',
@@ -681,8 +696,13 @@ jobs:
           grep -q 'ksu_handle_execveat' fs/exec.c
           grep -q 'ksu_handle_faccessat' fs/open.c
           grep -q 'ksu_handle_stat' fs/stat.c
-          grep -q 'ksu_handle_newfstat_ret' fs/stat.c
           grep -q 'ksu_handle_sys_reboot' kernel/reboot.c
+          # newfstat ret_hook sengaja TIDAK dipasang (lihat atas):
+          # ksu_handle_newfstat_ret tidak ada di Nova v3.0.0.
+          if grep -q 'ksu_handle_newfstat_ret' fs/stat.c; then
+            echo "ERROR: hook newfstat ret_hook masih ada di fs/stat.c — harusnya dihapus (fungsi tidak ada di Nova)" >&2
+            exit 1
+          fi
           echo "Manual hook fallback OK"
 
       - name: Disable CM4 watchdog for diagnostic build
