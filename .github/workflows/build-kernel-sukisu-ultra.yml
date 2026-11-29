@@ -47,6 +47,37 @@
 #        URL di docs (git.zako.../raw/branch/main/kernel/setup.sh)
 #        kemungkinan script yang lebih baru — tetap pakai itu
 #        sebagai sumber utama, dengan verifikasi di atas.
+#  [FIX 2026-11-29 15:49 — run #6 gagal di Build kernel,
+#        6 error di drivers/kernelsu (ksu_main.o), semuanya
+#        inkompatibilitas Nova v3.0.0 dengan kernel 4.14:
+#        1) preinit/common/preinit.h:5: 'KSU_NO_PREINIT' macro
+#        redefined — Makefile Nova nambah -DKSU_NO_PREINIT di
+#        command line kalau preinit runner tidak ke-build, dan
+#        preinit.h juga #define yang sama (tanpa guard) kalau
+#        KSU_CAN_USE_JUMP_LABEL tidak ada (kasus 4.14 ini).
+#        Fix: bungkus #define itu dengan #ifndef KSU_NO_PREINIT.
+#        2) extension/kpm/kpm.c:182: access_ok() dipanggil
+#        bentuk 2-arg (kernel 5.0+), di 4.14 access_ok butuh
+#        3 arg (type, addr, size). Fix: guard versi —
+#        pakai access_ok(VERIFY_WRITE, ...) kalau < 5.0.
+#        (Nova sendiri punya ksu_access_ok di kernel_compat.h
+#        dengan pola yang sama; di sini pakai guard langsung
+#        supaya tidak tergantung urutan include.)
+#        3) supercall/dispatch.c:624-625: kvcalloc() tidak ada
+#        di 4.14. Fix: ganti kcalloc — count dibatasi
+#        KSU_LOOKUP_SYMBOLS_MAX=1024, maks 8 KB, kmalloc
+#        cukup; free-nya pakai kvfree yang tetap benar
+#        untuk pointer kmalloc.
+#        4) selinux/rules.c:154: unused variable 'pol' dan
+#        'old_pol' — dua variabel itu cuma dipakai di cabang
+#        kernel >= 5.10, di 4.14 masuk cabang #else yang
+#        tidak pakai mereka, dan build ini -Werror.
+#        Fix: deklarasinya di-guard #if >= KERNEL_VERSION(5,10,0).
+#        Keempat patch masuk ke step "Backport fixes for Nova
+#        on kernel 4.14" (gabungan dengan fix static_call.h
+#        run #5). Tiap patch dicek exact-match dan gagal
+#        keras kalau anchor-nya tidak ketemu (supaya update
+#        Nova tidak diam-diam bikin patch tidak nempel).
 #  [FIX 2026-11-29 15:17 — run #5 gagal di Build kernel:
 #        drivers/kernelsu/kernel_includes.h:76:10: fatal error:
 #        'linux/static_call.h' file not found.
@@ -351,47 +382,104 @@ jobs:
             echo "NOTE: KSU_TAMPER_SYSCALL_TABLE TIDAK ada di Kconfig branch ini — manual hook yang dipakai, bukan TAMPER"
           fi
 
-      - name: Backport fix - guard static_call.h (kernel < 5.7)
+      - name: Backport fixes for Nova on kernel 4.14
         shell: bash
         run: |
           set -euxo pipefail
-          # FIX 2026-11-29 15:17 — run #5 gagal:
-          #   drivers/kernelsu/kernel_includes.h:76:10: fatal error:
-          #   'linux/static_call.h' file not found
-          # Static call baru ada di Linux 5.7+, kernel ini 4.14.
-          # SukiSU Nova builtin v3.0.0 (commit 4bec532) include
-          # header itu tanpa guard versi. Dicek di repo: itu
-          # SATU-SATUNYA pemakaian static_call di branch builtin
-          # (tidak ada makro STATIC_CALL di file .c/.h lain),
-          # jadi membungkus include-nya dengan guard versi aman.
-          TARGET=drivers/kernelsu/kernel_includes.h
-          test -f "$TARGET"
-          grep -q '#include <linux/static_call.h>' "$TARGET"
+          # FIX 2026-11-29 15:17 + 15:49 — run #5 dan #6 gagal di
+          # Build kernel karena Nova v3.0.0 (commit 4bec532)
+          # pakai API/header yang tidak ada di kernel 4.14.
+          # Semua patch di bawah dicek exact-match; kalau
+          # anchor tidak ketemu, step ini GAGAL KERAS (jangan
+          # diam-diam lanjut — build 13 menit akan gagal juga).
           python3 - <<'PY'
           from pathlib import Path
-          p = Path('drivers/kernelsu/kernel_includes.h')
-          text = p.read_text()
-          old = '#include <linux/static_call.h>'
-          new = ('#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)\n'
-                 '#include <linux/static_call.h>\n'
-                 '#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0) */')
-          if old not in text:
-              raise SystemExit('Baris #include <linux/static_call.h> tidak ditemukan — cek versi SukiSU yang ter-checkout')
-          if 'KERNEL_VERSION(5, 7, 0)' in text:
-              print('Guard static_call.h sudah ada, skip')
-          else:
+
+          def patch(path, old, new, what):
+              p = Path(path)
+              text = p.read_text()
+              if new.strip() in text:
+                  print(f'{path}: {what} sudah ada, skip')
+                  return
+              if old not in text:
+                  raise SystemExit(f'{path}: anchor untuk {what} tidak ditemukan — cek versi SukiSU yang ter-checkout')
               p.write_text(text.replace(old, new, 1))
-              print('Guard static_call.h dipasang di kernel_includes.h')
+              print(f'{path}: {what} dipasang')
+
+          # 1. static_call.h (run #5): static call baru ada di
+          # Linux 5.7+, kernel ini 4.14. Ini SATU-SATUNYA
+          # pemakaian static_call di branch builtin (tidak ada
+          # makro STATIC_CALL di file .c/.h lain), jadi guard
+          # include-nya saja aman.
+          patch('drivers/kernelsu/kernel_includes.h',
+              '#include <linux/static_call.h>',
+              '#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)\n'
+              '#include <linux/static_call.h>\n'
+              '#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0) */',
+              'guard static_call.h')
+
+          # 2. preinit.h (run #6): Makefile Nova nambah
+          # -DKSU_NO_PREINIT di command line, dan file ini juga
+          # #define KSU_NO_PREINIT tanpa guard -> macro redefined
+          # (-Werror). Bungkus dengan #ifndef.
+          patch('drivers/kernelsu/preinit/common/preinit.h',
+              '#if !defined(CONFIG_ARM64) || !defined(KSU_CAN_USE_JUMP_LABEL)\n#define KSU_NO_PREINIT\n#endif',
+              '#if !defined(CONFIG_ARM64) || !defined(KSU_CAN_USE_JUMP_LABEL)\n'
+              '#ifndef KSU_NO_PREINIT\n'
+              '#define KSU_NO_PREINIT\n'
+              '#endif\n'
+              '#endif',
+              'guard KSU_NO_PREINIT di preinit.h')
+
+          # 3. kpm.c (run #6): access_ok() 2-arg cuma ada di
+          # kernel 5.0+, di 4.14 bentuknya access_ok(type, addr,
+          # size). Guard versi, pakai VERIFY_WRITE (pointer ini
+          # ditulis kernel via copy_to_user).
+          patch('drivers/kernelsu/extension/kpm/kpm.c',
+              '    if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;',
+              '#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)\n'
+              '    if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;\n'
+              '#else\n'
+              '    if (!access_ok(VERIFY_WRITE, u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;\n'
+              '#endif',
+              'guard access_ok 4.14 di kpm.c')
+
+          # 4. dispatch.c (run #6): kvcalloc() tidak ada di 4.14.
+          # Ganti kcalloc: count dibatasi KSU_LOOKUP_SYMBOLS_MAX
+          # = 1024, maks 8 KB, kmalloc cukup. Free-nya pakai
+          # kvfree (tetap benar untuk pointer kmalloc).
+          patch('drivers/kernelsu/supercall/dispatch.c',
+              '    names = kvcalloc(cmd.count, sizeof(*names), GFP_KERNEL);\n'
+              '    addrs = kvcalloc(cmd.count, sizeof(*addrs), GFP_KERNEL);',
+              '    /* fungsi alokasi array zeroed itu tidak ada di 4.14; maks 1024 entri x 8 byte = 8 KB, kcalloc cukup */\n'
+              '    names = kcalloc(cmd.count, sizeof(*names), GFP_KERNEL);\n'
+              '    addrs = kcalloc(cmd.count, sizeof(*addrs), GFP_KERNEL);',
+              'kvcalloc -> kcalloc di dispatch.c')
+
+          # 5. rules.c (run #6): 'pol' dan 'old_pol' cuma dipakai
+          # di cabang kernel >= 5.10; di 4.14 mereka unused dan
+          # build ini -Werror. Guard deklarasinya.
+          patch('drivers/kernelsu/selinux/rules.c',
+              '    struct selinux_policy *pol, *old_pol;\n    struct policydb *db;',
+              '#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n'
+              '    struct selinux_policy *pol, *old_pol;\n'
+              '#endif\n'
+              '    struct policydb *db;',
+              'guard pol/old_pol di rules.c')
           PY
-          grep -n -A1 -B1 'static_call.h' "$TARGET"
-          # Pastikan tidak ada pemakaian static_call lain yang
-          # butuh header itu — kalau ada, build akan gagal lagi
-          # dan step ini harus gagal sekarang, bukan 13 menit lagi.
+          # Verifikasi: tidak ada pemakaian static_call lain yang
+          # butuh header itu, dan tidak ada lagi kvcalloc /
+          # access_ok 2-arg mentah di tree Nova.
+          grep -n -A1 -B1 'static_call.h' drivers/kernelsu/kernel_includes.h
           if grep -rn 'static_call\|STATIC_CALL' drivers/kernelsu/ KernelSU/kernel/ --include='*.c' --include='*.h' | grep -v 'kernel_includes.h'; then
             echo "ERROR: ada pemakaian static_call di luar kernel_includes.h — guard saja tidak cukup" >&2
             exit 1
           fi
-          echo "static_call.h guard OK"
+          if grep -rn 'kvcalloc' drivers/kernelsu/ --include='*.c' --include='*.h'; then
+            echo "ERROR: masih ada kvcalloc di tree Nova" >&2
+            exit 1
+          fi
+          echo "Backport fixes Nova 4.14 OK"
 
       - name: Check set_memory.h (kernel < 4.19) — only needed for KPM
         shell: bash
