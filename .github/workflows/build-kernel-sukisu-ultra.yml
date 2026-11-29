@@ -24,7 +24,7 @@ on:
           - main
         default: builtin
       enableTamperSyscallTable:
-        description: 'Enable CONFIG_KSU_TAMPER_SYSCALL_TABLE (recommended for 4.14 ARM32, skips manual hooks)'
+        description: 'Try CONFIG_KSU_TAMPER_SYSCALL_TABLE if present in Kconfig (NOT present in SukiSU-Nova builtin/main — manual hooks are used instead)'
         required: true
         type: boolean
         default: true
@@ -125,57 +125,51 @@ jobs:
           rm -rf KernelSU KernelSU-Next SukiSU SukiSU-Ultra
           rm -f drivers/kernelsu
 
-          # SukiSU Nova docs (sukisu.org/guide/how-to-integrate):
-          #   curl .../kernel/setup.sh | bash -s builtin
-          # builtin = manual hooks, TIDAK pakai kprobes, dan
-          # sudah membawa SUSFS (CONFIG_KSU_SUSFS).
-          # main = kprobes/kretprobes, untuk GKI / LKM.
-          #
-          # PERINGATAN (temuan 2026-11-29): setup.sh yang ada di
-          # GitHub raw (SukiSU-Ultra main & SukiSU-Nova main,
-          # isinya IDENTIK) itu script LAMA. Dia clone
-          # git.zako.shirkneko.top:20004/shirkneko/SukiSU lalu
-          # `git checkout "$1" || echo "Checkout default branch"`.
-          # Jadi `bash -s builtin` TIDAK memilih branch builtin —
-          # dia coba checkout tag/commit "builtin", gagal, lalu
-          # diam-diam balik ke main. URL git.zako di bawah
-          # (dari docs resmi) kemungkinan script yang lebih baru,
-          # tapi tetap harus DIVERIFIKASI branch-nya setelah ini.
-          curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s "$SUKISU_BRANCH"
+          # FIX 2026-11-29 09:17: JANGAN pakai setup.sh lagi.
+          # setup.sh (git.zako / GitHub raw) clone repo ShirkNeko
+          # yang salah dan diam-diam fallback ke main — main
+          # TIDAK punya CONFIG_KSU_SUSFS, builtin PUNYA.
+          # Clone LANGSUNG dari GitHub SukiSU-Nova, branch yang diminta.
+          # TERVERIFIK: raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/builtin/kernel/Kconfig
+          # punya menu "KernelSU - SUSFS" + config KSU_SUSFS,
+          # sedangkan .../main/kernel/Kconfig TIDAK punya SUSFS sama sekali.
+          git clone --depth 1 --branch "$SUKISU_BRANCH" https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
 
-          # Verifikasi branch yang benar-benar ter-checkout.
-          # Kalau input builtin tapi yang ke-checkout main, coba
-          # checkout builtin secara eksplisit — kalau itu juga
-          # gagal, build BERHENTI, jangan lanjut dengan branch salah.
-          if [ -d KernelSU/.git ]; then
-            echo "Branch ter-checkout: $(git -C KernelSU rev-parse --abbrev-ref HEAD)"
-            echo "Commit: $(git -C KernelSU rev-parse --short HEAD)"
-            if [ "$SUKISU_BRANCH" = "builtin" ]; then
-              CURRENT="$(git -C KernelSU rev-parse --abbrev-ref HEAD)"
-              if [ "$CURRENT" != "builtin" ]; then
-                echo "setup.sh tidak checkout builtin (dapat: $CURRENT), coba checkout builtin eksplisit..."
-                git -C KernelSU fetch origin builtin || true
-                git -C KernelSU checkout builtin || {
-                  echo "ERROR: branch builtin tidak ada / tidak bisa di-checkout di repo SukiSU ini" >&2
-                  git -C KernelSU branch -a || true
-                  exit 1
-                }
-                echo "Branch setelah checkout eksplisit: $(git -C KernelSU rev-parse --abbrev-ref HEAD)"
-              fi
-            fi
-          fi
+          echo "Branch ter-checkout: $(git -C KernelSU rev-parse --abbrev-ref HEAD)"
+          echo "Commit: $(git -C KernelSU rev-parse --short HEAD)"
+          echo "Remote: $(git -C KernelSU remote get-url origin)"
+
+          # Buat symlink + entri Makefile/Kconfig sendiri
+          # (persis yang dilakukan setup.sh, tanpa setup.sh).
+          ln -sf ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
           # Verifikasi integrasi benar-benar masuk ke tree.
           readlink -f drivers/kernelsu
+          test -L drivers/kernelsu
           test -f drivers/kernelsu/Kconfig
+          echo "--- Kconfig SukiSU (grep KSU/SUSFS) ---"
+          grep -E 'config KSU|config KPM' drivers/kernelsu/Kconfig || true
           if [ "$SUKISU_BRANCH" = "builtin" ]; then
             grep -q 'CONFIG_KSU_SUSFS' drivers/kernelsu/Kconfig || {
               echo "ERROR: CONFIG_KSU_SUSFS tidak ada di drivers/kernelsu/Kconfig — branch builtin tidak terpasang dengan benar" >&2
+              echo "Branch: $(git -C KernelSU rev-parse --abbrev-ref HEAD), commit: $(git -C KernelSU rev-parse --short HEAD)" >&2
               grep -E 'KSU|SUSFS' drivers/kernelsu/Kconfig || true
               exit 1
             }
+            echo "CONFIG_KSU_SUSFS ADA — builtin terpasang benar."
           fi
-          grep -q 'KSU_TAMPER_SYSCALL_TABLE' drivers/kernelsu/Kconfig && echo "KSU_TAMPER_SYSCALL_TABLE tersedia di Kconfig" || echo "NOTE: KSU_TAMPER_SYSCALL_TABLE tidak ada di Kconfig branch ini — perlu cek manual besok"
+          # TAMPER: TIDAK ADA di Kconfig SukiSU-Nova builtin/main
+          # yang sebenarnya (hanya di Kconfig referensi backslashxx).
+          # Catat ke env supaya step manual hook & Configure tahu.
+          if grep -q 'KSU_TAMPER_SYSCALL_TABLE' drivers/kernelsu/Kconfig; then
+            echo "HAS_TAMPER=true" >> "$GITHUB_ENV"
+            echo "KSU_TAMPER_SYSCALL_TABLE tersedia di Kconfig"
+          else
+            echo "HAS_TAMPER=false" >> "$GITHUB_ENV"
+            echo "NOTE: KSU_TAMPER_SYSCALL_TABLE TIDAK ada di Kconfig branch ini — manual hook yang dipakai, bukan TAMPER"
+          fi
 
       - name: Check set_memory.h (kernel < 4.19) — only needed for KPM
         shell: bash
@@ -285,15 +279,24 @@ jobs:
           grep -q 'static int can_umount' fs/namespace.c
           echo "path_umount backport OK"
 
-      - name: Apply manual hooks (fallback if TAMPER off)
-        if: ${{ inputs.enableTamperSyscallTable == false }}
+      - name: Apply manual hooks (builtin — TAMPER not in Nova Kconfig)
         shell: bash
         run: |
           set -euxo pipefail
-          # Fallback kalau CONFIG_KSU_TAMPER_SYSCALL_TABLE tidak dipakai.
+          # FIX 2026-11-29: manual hook adalah JALAN UTAMA buat builtin,
+          # bukan fallback. KSU_TAMPER_SYSCALL_TABLE TIDAK ADA di Kconfig
+          # SukiSU-Nova builtin/main yang sebenarnya, jadi step ini
+          # HANYA di-skip kalau TAMPER benar-benar ada di Kconfig DAN
+          # input enableTamperSyscallTable=true. Kalau tidak, hook
+          # WAJIB dipasang — kalau tidak, kernel SukiSU tidak punya
+          # hook sama sekali dan root tidak jalan.
+          if [ "${HAS_TAMPER:-false}" = "true" ] && [ "${ENABLE_TAMPER:-true}" = "true" ]; then
+            echo "TAMPER ada di Kconfig dan di-enable — skip manual hooks (jangan pasang keduanya)."
+            exit 0
+          fi
+          echo "TAMPER tidak dipakai (HAS_TAMPER=${HAS_TAMPER:-false}) — pasang manual hooks."
           # Patch dari panduan resmi SukiSU Nova, sukisu.org/guide/how-to-integrate
-          # (builtin branch). TAMPER=y sudah menggantikan hook-hook ini,
-          # jadi step ini DI-SKIP kalau TAMPER nyala — jangan pasang keduanya.
+          # (builtin branch).
           python3 - <<'PY'
           from pathlib import Path
 
@@ -427,11 +430,14 @@ jobs:
             scripts/config --file out/.config -e KSU_SUSFS || echo "KSU_SUSFS tidak bisa di-enable — cek Kconfig branch ini besok"
           fi
 
-          # Tamper syscall table — direkomendasikan untuk 3.0~4.14 ARM.
-          # Kalau nyala, manual hook execve/faccessat/newfstatat/
-          # newfstat ret/reboot/slow_avc_audit boleh di-skip.
-          if [ "${ENABLE_TAMPER:-true}" = "true" ]; then
-            scripts/config --file out/.config -e KSU_TAMPER_SYSCALL_TABLE || echo "KSU_TAMPER_SYSCALL_TABLE tidak bisa di-enable — fallback manual hook besok"
+          # Tamper syscall table — HANYA kalau benar-benar ada di Kconfig.
+          # Di SukiSU-Nova builtin/main yang sebenarnya, config ini
+          # TIDAK ADA (hanya di Kconfig referensi backslashxx),
+          # jadi di sini TIDAK di-enable dan manual hook yang dipakai.
+          if [ "${ENABLE_TAMPER:-true}" = "true" ] && [ "${HAS_TAMPER:-false}" = "true" ]; then
+            scripts/config --file out/.config -e KSU_TAMPER_SYSCALL_TABLE || echo "KSU_TAMPER_SYSCALL_TABLE tidak bisa di-enable"
+          else
+            echo "KSU_TAMPER_SYSCALL_TABLE tidak ada di Kconfig — skip, manual hook sudah dipasang di step sebelumnya."
           fi
 
           # Filesystem variant. EXT4 sudah didukung tree ini;
