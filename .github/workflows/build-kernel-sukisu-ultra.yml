@@ -43,6 +43,17 @@
 #        URL di docs (git.zako.../raw/branch/main/kernel/setup.sh)
 #        kemungkinan script yang lebih baru — tetap pakai itu
 #        sebagai sumber utama, dengan verifikasi di atas.
+#  [FIX 2026-11-29 14:29 — run #4 gagal di Build kernel:
+#        fs/open.c:382:13: error: ISO C90 forbids mixing
+#        declarations and code [-Werror,-Wdeclaration-after-
+#        statement] — extern ksu_handle_faccessat() dipasang
+#        setelah statement di SYSCALL_DEFINE3(faccessat).
+#        Perbaikan: semua manual hook sekarang dibungkus
+#        #pragma GCC diagnostic push / ignored
+#        "-Wdeclaration-after-statement" / pop (cara yang
+#        sama seperti yang sudah dipakai di newfstat ret_hook).
+#        Configure di run #4 lolos 3 detik, jadi fix ARCH
+#        arm64 sudah benar.
 #  [FIX 2026-11-29 11:13 — error Configure: Can't find default
 #        configuration "arch/arm/configs/a3core_eur_open_defconfig"!
 #        Penyebab: workflow pakai ARCH=arm, jadi make cari
@@ -451,22 +462,31 @@ jobs:
           insert_before('fs/exec.c', 'static int do_execveat_common',
               '\tif (IS_ERR(filename))',
               '#ifdef CONFIG_KSU\n'
+              '#pragma GCC diagnostic push\n'
+              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
               '\textern int ksu_handle_execveat(int *, struct filename **, void *, void *, int *);\n'
               '\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n'
+              '#pragma GCC diagnostic pop\n'
               '#endif\n\n')
           # 2. faccessat 4.14 — fs/open.c
           insert_before('fs/open.c', 'SYSCALL_DEFINE3(faccessat',
               '\tif (mode & ~S_IRWXO)',
               '#ifdef CONFIG_KSU\n'
+              '#pragma GCC diagnostic push\n'
+              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
               '\textern int ksu_handle_faccessat(int *, const char __user **, int *, int *);\n'
               '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n'
+              '#pragma GCC diagnostic pop\n'
               '#endif\n\n')
           # 3. newfstatat — fs/stat.c (arm64: tanpa fstatat64/fstat64 32-bit)
           insert_before('fs/stat.c', 'SYSCALL_DEFINE4(newfstatat',
               '\terror = vfs_fstatat(dfd, filename, &stat, flag);',
               '#ifdef CONFIG_KSU\n'
+              '#pragma GCC diagnostic push\n'
+              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
               '\textern int ksu_handle_stat(int *, const char __user **, int *);\n'
               '\tksu_handle_stat(&dfd, &filename, &flag);\n'
+              '#pragma GCC diagnostic pop\n'
               '#endif\n\n')
           # 4. newfstat ret_hook — fs/stat.c
           insert_before('fs/stat.c', 'SYSCALL_DEFINE2(newfstat',
@@ -482,8 +502,11 @@ jobs:
           insert_before('kernel/reboot.c', 'SYSCALL_DEFINE4(reboot',
               '\t/* We only trust the superuser',
               '#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)\n'
+              '#pragma GCC diagnostic push\n'
+              '#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"\n'
               '\textern int ksu_handle_sys_reboot(int, int, unsigned int, void __user **);\n'
               '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n'
+              '#pragma GCC diagnostic pop\n'
               '#endif\n\n')
           print('Manual hooks OK')
           PY
