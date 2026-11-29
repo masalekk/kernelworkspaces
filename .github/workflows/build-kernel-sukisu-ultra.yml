@@ -14,9 +14,13 @@
 #   perangkat yang vendor-nya 32-bit berisiko tidak boot.
 #
 # Status riset (update 2026-11-29 pagi, semua TODO tertutup):
-#  [OK]  builtin branch = manual hooks, bawa SUSFS sendiri
-#        (CONFIG_KSU_SUSFS + sub-options), jadi TIDAK perlu patch
-#        susfs4ksu terpisah. setup.sh: bash -s builtin
+#  [OK]  builtin branch = manual hooks, bawa opsi SUSFS di
+#        Kconfig (CONFIG_KSU_SUSFS + sub-options). TAPI patch
+#        kernel SUSFS-nya (fs/susfs.c, include/linux/susfs.h)
+#        TIDAK ikut — dan SUSFS untuk 4.14 (susfs4ksu v1.5.5)
+#        tidak cocok dengan Nova v3.0.0 (butuh fungsi SUSFS
+#        yang lebih baru). Jadi SUSFS DIMATIKAN di build ini,
+#        lihat [FIX 2026-11-29 15:17] di atas.
 #  [OK]  CONFIG_KSU_MANUAL_HOOK / CONFIG_KSU_TRACEPOINT_HOOK
 #        SUDAH TIDAK ADA di SukiSU Nova — jangan di-enable.
 #  [OK]  Untuk ARM 32-bit 4.14, yang direkomendasikan:
@@ -43,6 +47,39 @@
 #        URL di docs (git.zako.../raw/branch/main/kernel/setup.sh)
 #        kemungkinan script yang lebih baru — tetap pakai itu
 #        sebagai sumber utama, dengan verifikasi di atas.
+#  [FIX 2026-11-29 15:17 — run #5 gagal di Build kernel:
+#        drivers/kernelsu/kernel_includes.h:76:10: fatal error:
+#        'linux/static_call.h' file not found.
+#        Penyebab: SukiSU Nova builtin v3.0.0 (commit 4bec532)
+#        include <linux/static_call.h> TANPA guard versi di
+#        kernel_includes.h — padahal static call baru ada di
+#        Linux 5.7+, kernel ini 4.14 jadi headernya tidak ada.
+#        Dicek langsung di repo: itu SATU-SATUNYA pemakaian
+#        static_call di seluruh branch builtin (grep -r di
+#        kernel/ cuma ketemu baris itu, tidak ada makro
+#        STATIC_CALL di file lain), jadi aman di-guard.
+#        Perbaikan: step baru "Backport fix: guard static_call.h"
+#        membungkus include itu dengan
+#        #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0).
+#  [FIX 2026-11-29 15:17 — SUSFS DIMATIKAN di build ini:
+#        log run #5 juga mencatat "You have not integrated
+#        susfs in your kernel yet" — patch kernel SUSFS
+#        (fs/susfs.c + include/linux/susfs.h) memang belum
+#        pernah diintegrasikan workflow ini. Dan patch yang
+#        tersedia untuk 4.14 (susfs4ksu branch kernel-4.14)
+#        cuma SUSFS v1.5.5, sedangkan Nova v3.0.0 memanggil
+#        fungsi yang baru ada di SUSFS lebih baru
+#        (susfs_add_sus_path_loop, susfs_get_enabled_features,
+#        susfs_add_sus_avd_allowed_by_type, dll. — dicek:
+#        tidak ada di susfs.h v1.5.5). Jadi kalaupun patch
+#        4.14 dipasang, build akan gagal di link/compile
+#        Nova. Port SUSFS baru ke 4.14 itu kerjaan besar,
+#        di luar fix ini. Keputusan: CONFIG_KSU_SUSFS=n
+#        paksa di step Configure (input enableSusfs
+#        diabaikan sementara). Root SukiSU tetap jalan;
+#        hiding lanjut pakai ZygiskNext + Shamiko + Play
+#        Integrity Fork seperti rencana awal. Kalau nanti
+#        mau SUSFS, perlu port manual SUSFS >=1.5.9 ke 4.14.
 #  [FIX 2026-11-29 14:29 — run #4 gagal di Build kernel:
 #        fs/open.c:382:13: error: ISO C90 forbids mixing
 #        declarations and code [-Werror,-Wdeclaration-after-
@@ -314,6 +351,48 @@ jobs:
             echo "NOTE: KSU_TAMPER_SYSCALL_TABLE TIDAK ada di Kconfig branch ini — manual hook yang dipakai, bukan TAMPER"
           fi
 
+      - name: Backport fix - guard static_call.h (kernel < 5.7)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # FIX 2026-11-29 15:17 — run #5 gagal:
+          #   drivers/kernelsu/kernel_includes.h:76:10: fatal error:
+          #   'linux/static_call.h' file not found
+          # Static call baru ada di Linux 5.7+, kernel ini 4.14.
+          # SukiSU Nova builtin v3.0.0 (commit 4bec532) include
+          # header itu tanpa guard versi. Dicek di repo: itu
+          # SATU-SATUNYA pemakaian static_call di branch builtin
+          # (tidak ada makro STATIC_CALL di file .c/.h lain),
+          # jadi membungkus include-nya dengan guard versi aman.
+          TARGET=drivers/kernelsu/kernel_includes.h
+          test -f "$TARGET"
+          grep -q '#include <linux/static_call.h>' "$TARGET"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/kernelsu/kernel_includes.h')
+          text = p.read_text()
+          old = '#include <linux/static_call.h>'
+          new = ('#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)\n'
+                 '#include <linux/static_call.h>\n'
+                 '#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0) */')
+          if old not in text:
+              raise SystemExit('Baris #include <linux/static_call.h> tidak ditemukan — cek versi SukiSU yang ter-checkout')
+          if 'KERNEL_VERSION(5, 7, 0)' in text:
+              print('Guard static_call.h sudah ada, skip')
+          else:
+              p.write_text(text.replace(old, new, 1))
+              print('Guard static_call.h dipasang di kernel_includes.h')
+          PY
+          grep -n -A1 -B1 'static_call.h' "$TARGET"
+          # Pastikan tidak ada pemakaian static_call lain yang
+          # butuh header itu — kalau ada, build akan gagal lagi
+          # dan step ini harus gagal sekarang, bukan 13 menit lagi.
+          if grep -rn 'static_call\|STATIC_CALL' drivers/kernelsu/ KernelSU/kernel/ --include='*.c' --include='*.h' | grep -v 'kernel_includes.h'; then
+            echo "ERROR: ada pemakaian static_call di luar kernel_includes.h — guard saja tidak cukup" >&2
+            exit 1
+          fi
+          echo "static_call.h guard OK"
+
       - name: Check set_memory.h (kernel < 4.19) — only needed for KPM
         shell: bash
         run: |
@@ -566,10 +645,27 @@ jobs:
           # build builtin+SUSFS ini, dan butuh patch KernelPatch).
           scripts/config --file out/.config -d KPM || true
 
-          # SUSFS (builtin branch sudah bawa ini)
-          if [ "${ENABLE_SUSFS:-true}" = "true" ] && [ "$SUKISU_BRANCH" = "builtin" ]; then
-            scripts/config --file out/.config -e KSU_SUSFS || echo "KSU_SUSFS tidak bisa di-enable — cek Kconfig branch ini besok"
-          fi
+          # SUSFS — DIMATIKAN PAKSA di build ini (FIX 2026-11-29 15:17,
+          # run #5). Input enableSusfs SEMENTARA DIABAIKAN.
+          # Alasan: patch kernel SUSFS (fs/susfs.c,
+          # include/linux/susfs.h) belum pernah diintegrasikan,
+          # dan susfs4ksu branch kernel-4.14 cuma SUSFS v1.5.5,
+          # sedangkan Nova v3.0.0 memanggil fungsi SUSFS yang
+          # baru ada di versi lebih baru (susfs_add_sus_path_loop,
+          # susfs_get_enabled_features, susfs_add_sus_avd_allowed_by_type,
+          # dll.) — kalau KSU_SUSFS=y, build gagal di compile/link
+          # Nova. Port SUSFS baru ke 4.14 itu kerjaan besar,
+          # di luar fix ini. Root SukiSU tetap jalan tanpa SUSFS.
+          echo "SUSFS dimatikan paksa di build ini (Nova v3.0.0 butuh SUSFS > v1.5.5, sedangkan 4.14 cuma ada v1.5.5) — input enableSusfs diabaikan sementara."
+          scripts/config --file out/.config -d KSU_SUSFS
+          scripts/config --file out/.config -d KSU_SUSFS_SUS_PATH || true
+          scripts/config --file out/.config -d KSU_SUSFS_SUS_MOUNT || true
+          scripts/config --file out/.config -d KSU_SUSFS_SUS_KSTAT || true
+          scripts/config --file out/.config -d KSU_SUSFS_SPOOF_UNAME || true
+          scripts/config --file out/.config -d KSU_SUSFS_ENABLE_LOG || true
+          scripts/config --file out/.config -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG || true
+          scripts/config --file out/.config -d KSU_SUSFS_OPEN_REDIRECT || true
+          scripts/config --file out/.config -d KSU_SUSFS_SUS_MAP || true
 
           # Tamper syscall table — HANYA kalau benar-benar ada di Kconfig.
           # Di SukiSU-Nova builtin/main yang sebenarnya, config ini
